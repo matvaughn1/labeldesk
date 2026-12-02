@@ -1,0 +1,50 @@
+#!/bin/bash
+# LabelDesk repair helper. Runs as root through pkexec (the desktop's normal
+# password prompt). Safe to run any number of times.
+#   1. a udev rule so the logged-in user can always use DYMO label makers
+#   2. switch label makers stuck in "USB stick" mode over to printer mode
+#   3. apply it to the label maker that's plugged in now (no replug needed)
+set -u
+VENDOR=0922
+RULE=/etc/udev/rules.d/71-labeldesk-dymo.rules
+
+cat > "$RULE" <<'EOF'
+# Installed by LabelDesk: let the person at the computer use DYMO label makers.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0922", TAG+="uaccess", MODE:="0666"
+EOF
+if command -v usb_modeswitch >/dev/null; then
+    MS=$(command -v usb_modeswitch)
+    # storage-mode product -> printer-mode product (PnP, 420P, 280, Wireless PnP)
+    for pair in 1001:1002 1003:1004 1005:1006 1007:1008; do
+        from=${pair%%:*}; to=${pair##*:}
+        echo "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"$VENDOR\", ATTR{idProduct}==\"$from\", RUN+=\"$MS -v 0x$VENDOR -p 0x$from -V 0x$VENDOR -P 0x$to -m 0x01 -M 1b5a01\"" >> "$RULE"
+    done
+fi
+chmod 644 "$RULE"
+
+udevadm control --reload-rules
+
+# switch anything plugged in that's still in storage mode
+for d in /sys/bus/usb/devices/*; do
+    [ -f "$d/idVendor" ] || continue
+    [ "$(cat "$d/idVendor")" = "$VENDOR" ] || continue
+    p=$(cat "$d/idProduct")
+    case $p in
+        1001) to=1002 ;; 1003) to=1004 ;; 1005) to=1006 ;; 1007) to=1008 ;; *) to= ;;
+    esac
+    if [ -n "$to" ] && command -v usb_modeswitch >/dev/null; then
+        usb_modeswitch -v 0x$VENDOR -p 0x$p -V 0x$VENDOR -P 0x$to -m 0x01 -M 1b5a01 >/dev/null 2>&1
+    fi
+done
+sleep 1
+
+udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor=$VENDOR
+udevadm settle --timeout=10
+
+# belt and braces: open up the device nodes that exist right now
+for d in /sys/bus/usb/devices/*; do
+    [ -f "$d/idVendor" ] && [ "$(cat "$d/idVendor")" = "$VENDOR" ] || continue
+    node=/dev/bus/usb/$(printf %03d "$(cat "$d/busnum")")/$(printf %03d "$(cat "$d/devnum")")
+    [ -e "$node" ] && chmod 0666 "$node"
+done
+echo ok
